@@ -98,10 +98,12 @@ def run_headless(args) -> int:
     from .catalog import CONTENT_TYPES, CONTEXT_TOKENS, SPEECH_MODELS, TRANSLATOR_MODELS, recommended_translator
     from .llm import LMStudio
     from .errors import ScribeError
+    from .usernotes import combine
     from .pipeline import JobSettings, output_paths, run_job
 
     cfg = config.load()
     try:
+        notes = combine(args.notes, args.notes_file)  # first, so a bad file is reported before any slow work
         if not media.find_ffmpeg():
             print("ffmpeg not found; downloading a private copy...")
             media.download_ffmpeg()
@@ -128,7 +130,7 @@ def run_headless(args) -> int:
             return 2
         s = JobSettings(
             source=Path(args.run), audio_index=info.audio[args.track].index, content=content,
-            speech_model=sm_key, translator=tr_key, notes=args.notes or "",
+            speech_model=sm_key, translator=tr_key, notes=notes,
             review_notes=False, review_lines=False, honorifics=not args.no_honorifics, think=not args.no_think,
             make_mkv=not args.no_mkv, embed_video=args.embed, lmstudio_url=args.lmstudio or cfg.get("lmstudio_url", ""),
             speech_device=device, translator_gpu=fit.gpu if fit else "max", install_llmster=args.yes,
@@ -167,7 +169,9 @@ def main() -> None:
     ap.add_argument("--content", choices=["interview", "asmr", "stream", "general"])
     ap.add_argument("--speech", help="speech model key (see catalog.py)")
     ap.add_argument("--translator", help="LM Studio model key, e.g. google/gemma-4-31b")
-    ap.add_argument("--notes", help="names/topic hints for the AI")
+    ap.add_argument("--notes", metavar="TEXT", help="names/topic hints for the AI")
+    ap.add_argument("--notes-file", metavar="FILE",
+                    help="read those hints from a text, Markdown or HTML file (added after --notes if you use both)")
     ap.add_argument("--track", type=int, default=0, help="audio track number (0 = first)")
     ap.add_argument("--no-honorifics", action="store_true")
     ap.add_argument("--no-think", action="store_true", help="translator answers without reasoning first (3-5x faster)")
@@ -190,7 +194,7 @@ def main() -> None:
         sys.exit(run_headless(args))
     from .app import ScribeApp
 
-    ScribeApp(Path(args.file) if args.file else None).run()
+    ScribeApp(Path(args.file) if args.file else None, args.notes or "", args.notes_file or "").run()
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from .catalog import CONTEXT_TOKENS, ContentType
 from .errors import Cancelled, ScribeError
 from .llm import LMStudio, StreamFn, Truncated
 from .subtitles import Line
+from .usernotes import estimate_tokens
 
 log = logging.getLogger(__name__)
 Progress = Callable[[float, str], None]
@@ -62,9 +63,11 @@ def _format_notes(n: dict, user_notes: str) -> str:
 def build_context(llm: LMStudio, model_id: str, lines: list[Line], ct: ContentType, user_notes: str,
                   progress: Progress, cancelled: Callable[[], bool], stream: StreamFn | None = None) -> str:
     transcript = "\n".join(ln.ja for ln in lines)
+    # Long notes from the user take up room in every request, so read the transcript in smaller parts.
+    part_chars = PART_CHARS - min(1000, max(0, estimate_tokens(user_notes) - 500))
     parts, cur = [], ""
     for row in transcript.splitlines():
-        if len(cur) + len(row) > PART_CHARS and cur:
+        if len(cur) + len(row) > part_chars and cur:
             parts.append(cur)
             cur = ""
         cur += row + "\n"
@@ -184,9 +187,8 @@ def _translate_batch(llm, model_id, system, lines, ids, done, think, stream, dep
 
 
 def _budget(system: str, user: str) -> int:
-    """Tokens left for the reply (thinking included) once the prompt is in the context window.
-    Japanese is roughly one token per character, English about four characters per token: len/2 is a safe guess."""
-    return max(1024, CONTEXT_TOKENS - (len(system) + len(user)) // 2 - 64)
+    """Tokens left for the reply (thinking included) once the prompt is in the context window."""
+    return max(1024, CONTEXT_TOKENS - estimate_tokens(system + user) - 64)
 
 
 def _ask(llm: LMStudio, model_id: str, system: str, user: str, schema: dict, think: dict,

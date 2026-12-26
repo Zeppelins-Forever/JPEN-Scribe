@@ -40,7 +40,7 @@ uv run jpen-scribe --check              # show detected GPU, ffmpeg and LM Studi
 
 Pick the file, say what kind of audio it is, and press **Start**. The panel on the right explains each option as you move through it, including what fits on your GPU. ★ marks the recommended choice.
 
-The single best way to improve quality is the **Notes for the AI** box: names and their English spellings, who is speaking, and what it's about.
+The single best way to improve quality is the **Notes for the AI** box: names and their English spellings, who is speaking, and what it's about. Type them in, choose a text, Markdown or HTML file, or do both. There's room for 6,000 characters (each Japanese character counts as three); the app tells you if it's too much.
 
 **Speed vs. thinking.** Gemma 4 and Qwen 3.6 can "think" before answering. The *Let the translator think* option is on by default, which is the most careful choice but slow. Early measurements on a 3090 with Gemma 4 31B were about **15 s per subtitle line with thinking** and **2.5 s per line without**. An hour of dense speech (~900 lines) therefore takes roughly 3–4 hours with thinking, or about 40 minutes without. Transcription and timing take only a few minutes either way. The "read for context" step always thinks. Qwen 3.6 tends to think for so long that it runs out of room; when that happens twice in a job, JPEN Scribe stops asking it to think for the rest of that job.
 
@@ -50,6 +50,12 @@ The single best way to improve quality is the **Notes for the AI** box: names an
 
 ```
 uv run jpen-scribe --run FILE --content asmr --notes "Speaker: 小倉唯 (Yui Ogura)" --yes
+```
+
+Longer notes can come from a text, Markdown or HTML file. Use `--notes` as well to add something for just this recording:
+
+```
+uv run jpen-scribe --run FILE --content asmr --notes-file characters.md --notes "Only Flandre speaks in this one."
 ```
 
 `--content` is one of `interview`, `asmr`, `stream` or `general`. Other options: `--speech`, `--translator`, `--no-think`, `--embed` (videos), `--no-mkv` and `--lmstudio http://otherpc:1234`. `--run` skips the review screens.

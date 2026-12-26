@@ -160,7 +160,11 @@ HELP = {
         "## Notes for the AI\n"
         "Optional, but the single best way to improve quality. Mention names and how to spell them in English, "
         "who is speaking, and what it's about.\n\n"
-        "Example: `Host: 田中 (Tanaka). Guest: voice actress 佐藤みき (Miki Sato). Topic: her new anime role.`"
+        "Example: `Host: 田中 (Tanaka). Guest: voice actress 佐藤みき (Miki Sato). Topic: her new anime role.`\n\n"
+        "Type them in the box, pick a **text, Markdown or HTML file**, or do both (the typed notes come first). A file "
+        "is handy for longer notes or ones you reuse, such as a character list for a series. It's read again each "
+        "time you press Start, so you can keep editing it.\n\n"
+        "Keep it to the essentials: there's room for 6,000 characters, and each Japanese character counts as three."
     ),
     "review_context": (
         "## Check the AI's notes\n"

@@ -180,6 +180,25 @@ def extract_cover(info: MediaInfo, out_png: Path) -> bool:
 
 _EVEN_SCALE = "scale=w='trunc(min(1920,iw)/2)*2':h=-2,format=yuv420p"
 
+# Best first. Some Linux distros (Fedora) ship ffmpeg without x264; mpeg4 is built into every ffmpeg.
+_STILL_ENCODERS = [
+    ["-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", "20"],
+    ["-c:v", "libopenh264", "-b:v", "1M", "-g", "250"],
+    ["-c:v", "mpeg4", "-q:v", "3", "-g", "250"],
+]
+
+
+def _still_encoder() -> list[str]:
+    """The first encoder that really works here. (Being listed by ffmpeg isn't enough: Fedora's OpenH264 can be a stub.)"""
+    for enc in _STILL_ENCODERS[:-1]:
+        try:
+            _run_ffmpeg(["-f", "lavfi", "-i", "color=c=black:s=320x240:r=10", "-frames:v", "1", "-pix_fmt", "yuv420p",
+                         *enc, "-f", "null", "-"], 0, None, None, "testing a video encoder")
+            return enc
+        except ScribeError:
+            continue
+    return _STILL_ENCODERS[-1]
+
 
 def make_audio_mkv(info: MediaInfo, stream_index: int, cover: Path | None, en_srt: Path, ja_srt: Path,
                    out: Path, progress=None, cancelled=None) -> None:
@@ -189,13 +208,13 @@ def make_audio_mkv(info: MediaInfo, stream_index: int, cover: Path | None, en_sr
     else:
         pic = ["-f", "lavfi", "-i", "color=c=black:s=1280x720:r=10"]
     tmp = out.with_name(out.stem + ".part.mkv")
+    encoder = _still_encoder()
 
     def args(audio_codec: str) -> list[str]:
         return [
             *pic, "-i", str(info.path), "-i", str(en_srt), "-i", str(ja_srt),
             "-map", "0:v", "-map", f"1:{stream_index}", "-map", "2", "-map", "3",
-            "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", "20", "-vf", _EVEN_SCALE,
-            "-r", "10", "-c:a", audio_codec, "-c:s", "srt",
+            *encoder, "-vf", _EVEN_SCALE, "-r", "10", "-c:a", audio_codec, "-c:s", "srt",
             "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
             "-metadata:s:s:1", "language=jpn", "-metadata:s:s:1", "title=Japanese",
             "-disposition:v:0", "default", "-disposition:a:0", "default",

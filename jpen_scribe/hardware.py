@@ -1,6 +1,7 @@
 """Find out what GPU/RAM we have and whether a model will fit."""
 
 import platform
+import sys
 from dataclasses import dataclass
 
 import psutil
@@ -49,7 +50,10 @@ class Fit:
     text: str         # short label for menus
 
 
-HEADROOM_GB = 0.7  # JPEN Scribe's own GPU context + a safety margin
+# Kept free for what JPEN Scribe itself still holds after the speech steps (about 0.3 GB) + a safety margin.
+# Windows gets more: when the GPU is full its driver quietly spills into RAM (very slow) instead of reporting an
+# error. Elsewhere the load fails cleanly and LMStudio.load() retries with less on the GPU.
+HEADROOM_GB = 0.7 if sys.platform == "win32" else 0.45
 
 
 def translator_fit(size_gb: float, hw: Hardware, estimate_gb: float | None = None) -> Fit:

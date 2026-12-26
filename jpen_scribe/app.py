@@ -25,6 +25,7 @@ from .errors import Cancelled, ScribeError
 from .llm import DEFAULT_URL, LMStudio, install_command
 from .pipeline import STAGES, JobSettings, output_paths, run_job
 from .subtitles import Line
+from .usernotes import NOTES_EXT, combine
 
 log = logging.getLogger(__name__)
 MEDIA_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".mka", ".mp4", ".mkv", ".webm",
@@ -83,34 +84,39 @@ class Confirm(ModalScreen[str]):
         self.dismiss(self.buttons[-1][1])
 
 
-class MediaTree(DirectoryTree):
+class PickerTree(DirectoryTree):
+    def __init__(self, path: Path, extensions: set[str], **kw):
+        self.extensions = extensions
+        super().__init__(path, **kw)
+
     def filter_paths(self, paths):
         return [p for p in paths if not p.name.startswith(".")
-                and (p.is_dir() or p.suffix.lower() in MEDIA_EXT)]
+                and (p.is_dir() or p.suffix.lower() in self.extensions)]
 
 
 class FilePicker(ModalScreen[Path | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("backspace", "up", "Up a folder", show=True)]
 
-    def __init__(self, start: Path):
+    def __init__(self, start: Path, title: str = "Choose an audio or video file", extensions: set[str] = MEDIA_EXT):
         super().__init__()
         self.start = start if start.is_dir() else Path.home()
+        self.title_text, self.extensions = title, extensions
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker"):
-            yield Label("Choose an audio or video file", id="dialog-title")
+            yield Label(self.title_text, id="dialog-title")
             yield Input(str(self.start), id="picker-path",
                         placeholder="Type a folder (e.g. D:\\) and press Enter")
-            yield MediaTree(self.start, id="picker-tree")
+            yield PickerTree(self.start, self.extensions, id="picker-tree")
             with Horizontal(id="dialog-buttons"):
                 yield Button("Up a folder", name="up")
                 yield Button("Cancel", name="cancel")
 
     def on_mount(self) -> None:
-        self.query_one(MediaTree).focus()
+        self.query_one(PickerTree).focus()
 
     def _go(self, folder: Path) -> None:
-        tree = self.query_one(MediaTree)
+        tree = self.query_one(PickerTree)
         tree.path = folder
         self.query_one("#picker-path", Input).value = str(folder)
 
@@ -132,7 +138,7 @@ class FilePicker(ModalScreen[Path | None]):
         self.action_up() if event.button.name == "up" else self.dismiss(None)
 
     def action_up(self) -> None:
-        cur = Path(self.query_one(MediaTree).path)
+        cur = Path(self.query_one(PickerTree).path)
         if cur.parent != cur:
             self._go(cur.parent)
 
@@ -166,10 +172,10 @@ class SetupScreen(Screen):
     BINDINGS = [Binding("ctrl+o", "browse", "Open file"), Binding("ctrl+r", "start", "Start"),
                 Binding("ctrl+q", "app.quit", "Quit")]
 
-    def __init__(self, initial: Path | None = None):
+    def __init__(self, initial: Path | None = None, notes: str = "", notes_file: str = ""):
         super().__init__()
         self.cfg = config.load()
-        self.initial = initial
+        self.initial, self.initial_notes, self.initial_notes_file = initial, notes, notes_file
         self.info: media.MediaInfo | None = None
         self.hw: hardware.Hardware | None = None
         self.lm_status = "checking"
@@ -184,7 +190,7 @@ class SetupScreen(Screen):
         with Horizontal(id="main"):
             with VerticalScroll(id="form"):
                 yield Label("Audio or video file", classes="field")
-                with Horizontal(id="path-row"):
+                with Horizontal(classes="file-row"):
                     yield Input(placeholder="Paste or drag a file here, or press Browse", id="path",
                                 tooltip="Any audio or video file. Your file is never modified.")
                     yield Button("Browse...", id="browse")
@@ -202,8 +208,13 @@ class SetupScreen(Screen):
                 yield Select([("Checking your hardware...", "")], id="translator", allow_blank=False,
                              tooltip="Translates the Japanese text into English. ★ = recommended for your GPU.")
                 yield Label("Notes for the AI (optional, but helps a lot)", classes="field")
-                yield Input(placeholder="e.g. Host: 田中 (Tanaka). Topic: her new anime role.", id="notes",
-                            tooltip="Names and their English spelling, who's speaking, what it's about.")
+                yield Input(self.initial_notes, placeholder="e.g. Host: 田中 (Tanaka). Topic: her new anime role.",
+                            id="notes", tooltip="Names and their English spelling, who's speaking, what it's about.")
+                with Horizontal(classes="file-row"):
+                    yield Input(self.initial_notes_file, placeholder="...and/or a notes file (text, Markdown, HTML)",
+                                id="notes-file", tooltip="For longer notes, or ones you reuse. Your file is only read.")
+                    yield Button("Browse...", id="browse-notes")
+                yield Static("", id="notes-info")
                 yield Checkbox("Let me check the AI's notes before translating", id="review_notes",
                                value=self.cfg.get("review_notes", True))
                 yield Checkbox("Let me review the translation before saving", id="review_lines",
@@ -229,6 +240,7 @@ class SetupScreen(Screen):
         if self.initial:
             self.query_one("#path", Input).value = str(self.initial)
         self.query_one("#path", Input).focus()
+        self._check_notes()
 
     @work(thread=True, exclusive=True, group="env")
     def detect_environment(self) -> None:
@@ -385,9 +397,9 @@ class SetupScreen(Screen):
     def on_descendant_focus(self, event) -> None:
         node = event.widget
         while node is not None and node is not self:
-            if node.id in ("path", "browse", "track", "content", "speech", "translator", "notes", "review_notes",
-                           "review_lines", "honorifics", "think", "mkv", "embed", "lmurl"):
-                self._show_help("path" if node.id == "browse" else node.id)
+            if node.id in ("path", "browse", "track", "content", "speech", "translator", "notes", "notes-file",
+                           "browse-notes", "review_notes", "review_lines", "honorifics", "think", "mkv", "embed", "lmurl"):
+                self._show_help({"browse": "path", "notes-file": "notes", "browse-notes": "notes"}.get(node.id, node.id))
                 return
             node = node.parent
 
@@ -452,6 +464,39 @@ class SetupScreen(Screen):
                 self.query_one("#path", Input).value = str(p)
 
         self.app.push_screen(FilePicker(start), chosen)
+
+    @on(Button.Pressed, "#browse-notes")
+    def browse_notes(self) -> None:
+        for field in ("#notes-file", "#path"):  # start next to the current notes file, or next to the audio
+            cur = Path(clean_path(self.query_one(field, Input).value)).parent
+            if str(cur) not in ("", ".") and cur.is_dir():
+                break
+        else:
+            cur = Path(self.cfg.get("last_dir", Path.home()))
+
+        def chosen(p: Path | None):
+            if p:
+                self.query_one("#notes-file", Input).value = str(p)
+
+        self.app.push_screen(FilePicker(cur, "Choose a notes file (text, Markdown, HTML)", NOTES_EXT), chosen)
+
+    def _notes(self) -> str:
+        """The typed notes and the notes file together. Raises ScribeError if the file can't be used."""
+        return combine(self.query_one("#notes", Input).value, clean_path(self.query_one("#notes-file", Input).value))
+
+    @on(Input.Changed, "#notes")
+    @on(Input.Changed, "#notes-file")
+    def _check_notes(self) -> None:
+        info = self.query_one("#notes-info", Static)
+        try:
+            notes = self._notes()
+        except ScribeError as e:
+            info.update(Text.assemble((e.message, "red"), " ", e.hint))
+            return
+        if self.query_one("#notes-file", Input).value.strip():
+            info.update(Text.assemble(("✓ ", "green"), f"{len(notes):,} characters of notes"))
+        else:
+            info.update("")
 
     @on(Input.Changed, "#path")
     def path_changed(self) -> None:
@@ -524,10 +569,16 @@ class SetupScreen(Screen):
         self._refresh_status()
         info, hw = self.info, self.hw
         q = self.query_one
+        try:
+            notes = self._notes()  # read the file now, so edits made since it was picked count
+        except ScribeError as e:
+            await self._ask("There's a problem with the notes", f"{e.message}\n\n{e.hint}", [("OK", "no", "primary")],
+                            "error")
+            return
         s = JobSettings(
             source=info.path, audio_index=q("#track", Select).value, content=self._content(),
             speech_model=q("#speech", Select).value, translator=q("#translator", Select).value,
-            notes=q("#notes", Input).value.strip(), review_notes=q("#review_notes", Checkbox).value,
+            notes=notes, review_notes=q("#review_notes", Checkbox).value,
             review_lines=q("#review_lines", Checkbox).value, honorifics=q("#honorifics", Checkbox).value,
             think=q("#think", Checkbox).value,
             make_mkv=q("#mkv", Checkbox).value, embed_video=q("#embed", Checkbox).value,
@@ -1059,9 +1110,9 @@ class ScribeApp(App):
     #form { width: 3fr; padding: 0 1; }
     #help { width: 2fr; border-left: tall $primary 40%; padding: 0 1; overflow-y: auto; }
     .field { margin-top: 1; color: $text-accent; text-style: bold; }
-    #path-row { height: auto; }
-    #path { width: 1fr; }
-    #fileinfo { margin: 0 1; }
+    .file-row { height: auto; }
+    #path, #notes-file { width: 1fr; }
+    #fileinfo, #notes-info { margin: 0 1; }
     #content { width: 100%; }
     #start { margin: 1 0 2 0; width: 100%; }
     .hidden { display: none; }
@@ -1097,9 +1148,9 @@ class ScribeApp(App):
     #done { padding: 1 2; height: 1fr; }
     """
 
-    def __init__(self, initial: Path | None = None):
+    def __init__(self, initial: Path | None = None, notes: str = "", notes_file: str = ""):
         super().__init__()
-        self.initial = initial
+        self.initial, self.initial_notes, self.initial_notes_file = initial, notes, notes_file
 
     def on_mount(self) -> None:
-        self.push_screen(SetupScreen(self.initial))
+        self.push_screen(SetupScreen(self.initial, self.initial_notes, self.initial_notes_file))

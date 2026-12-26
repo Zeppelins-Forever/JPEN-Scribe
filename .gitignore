@@ -1,0 +1,54 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Test recordings and your own notes for the AI
+test-audios/
+llm-notes*
+
+# Audio and video (inputs, and the MKVs JPEN Scribe makes)
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.wav
+*.ogg
+*.opus
+*.wma
+*.mka
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wmv
+*.m4v
+*.flv
+
+# Subtitles JPEN Scribe makes
+*.srt
+
+# Models, in case any are downloaded here
+*.gguf
+*.safetensors
+
+# Logs, secrets, editors and operating systems
+*.log
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

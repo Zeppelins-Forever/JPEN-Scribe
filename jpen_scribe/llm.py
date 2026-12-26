@@ -53,6 +53,20 @@ def _tail(p: subprocess.CompletedProcess, n: int = 6) -> str:
     return "\n".join([l for l in text.splitlines() if l.strip()][-n:])
 
 
+# What a failed load looks like when the GPU is full. Depending on which part didn't fit, the engine either reports
+# the failed allocation or simply crashes (SIGABRT on Linux).
+_MEMORY_ERROR = re.compile(r"allocat|out of memory|SIGABRT|before becoming healthy", re.I)
+_GPU_STEPS = (0.98, 0.95, 0.85, 0.7, 0.5)  # small steps first: every layer moved to RAM costs a lot of speed
+
+
+def _less_gpu(gpu: str) -> str | None:
+    """The next smaller `--gpu` value to try after running out of GPU memory, or None to give up."""
+    if gpu == "off":
+        return None
+    now = 1.0 if gpu == "max" else float(gpu)
+    return next((f"{step:.2f}" for step in _GPU_STEPS if step < now), None)
+
+
 class LMStudio:
     def __init__(self, url: str = DEFAULT_URL):
         self.url = (url or DEFAULT_URL).rstrip("/")
@@ -211,21 +225,31 @@ class LMStudio:
         self.unload()  # a leftover instance from an earlier run that didn't finish cleanly
         lms = find_lms()
         if self.is_local and lms:
-            # --ttl: if JPEN Scribe is killed mid-job, LM Studio frees the memory by itself after an idle hour.
-            cmd = [lms, "load", key, "--context-length", str(context), "--gpu", gpu, "--identifier", INSTANCE_ID,
-                   "--ttl", "3600", "-y"]
-            log.info("running: %s", " ".join(cmd))
-            try:
-                p = _run(cmd, 1800)
-            except subprocess.TimeoutExpired as e:
-                raise ScribeError("Loading the translation model took more than 30 minutes.") from e
-            if p.returncode != 0:
-                raise ScribeError(f"LM Studio couldn't load {key}.", _tail(p) +
-                                  "\nIt may not fit in memory; try a smaller model.")
-        else:  # remote server: let LM Studio decide GPU offload itself
-            self._post("/api/v1/models/load", {"model": key, "context_length": context}, timeout=1800)
-            return self._loaded_id(key)
-        return INSTANCE_ID
+            while True:
+                # --parallel 1: we send one request at a time. LM Studio's default (4 slots) reserves about 2 GB more
+                # for Gemma 4 31B, which its own estimate doesn't count, so the model no longer fits on a 24 GB GPU.
+                # --ttl: if JPEN Scribe is killed mid-job, LM Studio frees the memory by itself after an idle hour.
+                cmd = [lms, "load", key, "--context-length", str(context), "--parallel", "1", "--gpu", gpu,
+                       "--identifier", INSTANCE_ID, "--ttl", "3600", "-y"]
+                log.info("running: %s", " ".join(cmd))
+                try:
+                    p = _run(cmd, 1800)
+                except subprocess.TimeoutExpired as e:
+                    raise ScribeError("Loading the translation model took more than 30 minutes.") from e
+                if p.returncode == 0:
+                    return INSTANCE_ID
+                error = _tail(p)
+                less = _less_gpu(gpu) if _MEMORY_ERROR.search(error) else None
+                if less is None:
+                    raise ScribeError(f"LM Studio couldn't load {key}.", error +
+                                      "\nIt may not fit in memory; try a smaller model.")
+                log.warning("load failed with --gpu %s, retrying with %s:\n%s", gpu, less, error)
+                log_fn(f"Not enough free GPU memory. Trying again with about {float(less):.0%} of the model on the GPU "
+                       "and the rest in RAM; translating will be slower.")
+                gpu = less
+        # remote server: let LM Studio decide GPU offload itself
+        self._post("/api/v1/models/load", {"model": key, "context_length": context, "parallel": 1}, timeout=1800)
+        return self._loaded_id(key)
 
     def _loaded_id(self, key: str) -> str:
         m = self.find(key)
