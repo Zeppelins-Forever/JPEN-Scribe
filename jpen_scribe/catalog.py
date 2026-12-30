@@ -176,6 +176,7 @@ HELP = {
         "Type them in the box, pick a **text, Markdown or HTML file**, or do both (the typed notes come first). A file "
         "is handy for longer notes or ones you reuse, such as a character list for a series. It's read again each "
         "time you press Start, so you can keep editing it.\n\n"
+        "The file's name is passed on automatically, so there's no need to repeat it.\n\n"
         "Keep it to the essentials: there's room for 6,000 characters, and each Japanese character counts as three."
     ),
     "save-notes": (
@@ -184,7 +185,7 @@ HELP = {
         "a folder instead, the names also say which folder each file came from, so none overwrite each other.\n\n"
         "If you check the notes before translating, your changes are included. You can also save a copy by hand from that "
         "screen, under any name.\n\n"
-        "A saved file works as a *notes file* for the next recording."
+        "A saved file works as a *notes file* for the next recording. (The file name in it is left out then.)"
     ),
     "service-speech": (
         "## Speech recognition by a service\n"
@@ -196,14 +197,15 @@ HELP = {
     ),
     "service-translate": (
         "## Translation by a service\n"
-        "**{model}** at **{host}** reads the transcript and translates it. The Japanese text and your notes are sent "
-        "there; the audio isn't. LM Studio isn't needed.\n\n"
+        "**{model}** at **{host}** reads the transcript and translates it. The Japanese text, your notes and the file's "
+        "name are sent there; the audio isn't. LM Studio isn't needed.\n\n"
         "Online services usually charge by use, and some refuse adult or violent content. Lines a service won't "
         "translate are marked with **!**."
     ),
     "review_notes": (
         "## Check the AI's notes\n"
         "Before translating, the AI reads the whole transcript and writes a summary, a speaker list and a glossary. "
+        "The file's name is at the top, since it can be a clue too; correct or remove it if it's misleading. "
         "This lets you fix names or terms first, so they're right everywhere. Takes a minute; recommended."
     ),
     "review_lines": (

@@ -10,7 +10,7 @@ from .catalog import ContentType
 from .errors import Cancelled, ScribeError
 from .llm import ChatClient, StreamFn, Truncated
 from .subtitles import Line
-from .usernotes import estimate_tokens
+from .usernotes import FILE_NAME_HEADING, estimate_tokens
 
 log = logging.getLogger(__name__)
 Progress = Callable[[float, str], None]
@@ -46,8 +46,8 @@ You will read a machine transcript of Japanese audio (it may contain mis-heard w
 Be accurate. Don't invent facts that aren't supported by the transcript or the user's notes."""
 
 
-def _format_notes(n: dict, user_notes: str) -> str:
-    parts = []
+def _format_notes(n: dict, user_notes: str, file_name: str) -> str:
+    parts = [FILE_NAME_HEADING, file_name, ""]
     if user_notes.strip():
         parts += ["# Notes from the user", user_notes.strip(), ""]
     parts += ["# Summary", n.get("summary", "").strip(), "", "# Speakers"]
@@ -60,7 +60,7 @@ def _format_notes(n: dict, user_notes: str) -> str:
     return "\n".join(parts).strip() + "\n"
 
 
-def build_context(llm: ChatClient, model_id: str, lines: list[Line], ct: ContentType, user_notes: str,
+def build_context(llm: ChatClient, model_id: str, lines: list[Line], ct: ContentType, user_notes: str, file_name: str,
                   progress: Progress, cancelled: Callable[[], bool], stream: StreamFn | None = None) -> str:
     transcript = "\n".join(ln.ja for ln in lines)
     # Long notes from the user take up room in every request, so read the transcript in smaller parts.
@@ -79,7 +79,9 @@ def build_context(llm: ChatClient, model_id: str, lines: list[Line], ct: Content
         if cancelled():
             raise Cancelled()
         progress(i / len(parts), f"Reading the transcript ({i + 1}/{len(parts)})")
-        user = f"Kind of recording: {ct.label}.\n"
+        user = (f"Kind of recording: {ct.label}.\n"
+                f"File name: {file_name}\n(It may hint at the title, speaker or topic, or may mean nothing. If it doesn't "
+                "fit the transcript or the user's notes, ignore it.)\n")
         if user_notes.strip():
             user += f"Notes from the user (trust these):\n{user_notes.strip()}\n"
         if notes:
@@ -91,7 +93,7 @@ def build_context(llm: ChatClient, model_id: str, lines: list[Line], ct: Content
         except ValueError as e:  # notes are a bonus; carry on without this part rather than fail
             log.warning("context pass failed on part %d: %s", i + 1, e)
     progress(1.0, "Notes ready")
-    return _format_notes(notes, user_notes)
+    return _format_notes(notes, user_notes, file_name)
 
 
 # ---------------------------------------------------------------- pass 2: translate

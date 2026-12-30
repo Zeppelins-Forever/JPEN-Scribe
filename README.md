@@ -5,7 +5,7 @@ Turns Japanese audio or video into **Japanese and English subtitles**, entirely 
 1. **Find speech** – Silero VAD finds where people talk.
 2. **Transcribe** – Qwen3-ASR (interviews, streams) or anime-whisper (ASMR, acted voices).
 3. **Time it** – Qwen3-ForcedAligner times every word, so subtitles start and end with the speech.
-4. **Understand** – an LLM in LM Studio reads the whole transcript and writes notes (summary, speakers, glossary) that you can correct.
+4. **Understand** – an LLM in LM Studio reads the whole transcript, with the file's name as an extra clue, and writes notes (summary, speakers, glossary) that you can correct.
 5. **Translate** – overlapping batches with those notes, so names stay consistent and the tone fits the genre.
 6. **Review and save** – `Name.ja.srt` and `Name.en.srt` next to your file, plus an MKV for audio files (cover art + audio + both subtitle tracks, English on by default).
 
@@ -103,7 +103,7 @@ By default everything runs on your computer. If it isn't powerful enough, transl
 | Other OpenAI-compatible services and servers | yes | if they offer `/audio/transcriptions` |
 
 - **Cost.** ChatGPT and Claude subscriptions don't include API use; that's paid separately, by use.
-- **Privacy.** For translation, the transcript and your notes are sent to the service. For speech recognition, the audio is.
+- **Privacy.** For translation, the transcript, your notes and the file's name are sent to the service. For speech recognition, the audio is.
 - **Content.** Some services refuse adult or violent material. Lines they won't translate are marked with **!**.
 - **What stays local.** Finding speech and timing the subtitles always happen on your computer. That works without a GPU: a 12-thread desktop processor needed about 8 seconds per minute of audio for the timing.
 - **Keys** are kept in `api-keys.json` in your user config folder, readable only by you, and are only ever sent to the address you entered them for. You can use an environment variable instead (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_API_KEY`, `GROQ_API_KEY`, or `JPEN_SCRIBE_API_KEY` for others).

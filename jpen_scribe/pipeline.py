@@ -239,13 +239,14 @@ def run_job(s: JobSettings, info: media.MediaInfo, ui: JobUI) -> list[Path]:
         # 6. context notes ----------------------------------------------------------
         step("notes")
         transcript_hash = _h(*[ln.ja for ln in lines])
-        notes_file = work / f"notes-{_h(s.translator_name, transcript_hash, s.notes, ct.key)}.txt"
+        file_name = " ".join(s.source.stem.split())  # one line, whatever the name contains
+        notes_file = work / f"notes-{_h(s.translator_name, transcript_hash, s.notes, ct.key, file_name)}.txt"
         if notes_file.exists():
             notes = notes_file.read_text(encoding="utf-8")
         else:
             if ai:
                 ai("section", f"{s.translator_name}: reading for context")
-            notes = translate.build_context(lm, model_id, lines, ct, s.notes, ui.progress, ui.cancelled, ai)
+            notes = translate.build_context(lm, model_id, lines, ct, s.notes, file_name, ui.progress, ui.cancelled, ai)
             notes_file.write_text(notes, encoding="utf-8")
         if s.review_notes:
             ui.progress(None, "Waiting for you to check the notes...")

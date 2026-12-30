@@ -268,7 +268,7 @@ class ServiceSetup(ModalScreen[Service | None]):
         self.query_one("#sv-status", Static).update(Text(text, style))
 
     def _say_default(self) -> None:
-        sent = "The transcript and your notes are" if self.purpose == "translate" else "The audio is"
+        sent = "The transcript, your notes and the file's name are" if self.purpose == "translate" else "The audio is"
         self._say(f"{sent} sent to the address above. Everything else stays on this computer.")
 
     @on(Select.Changed, "#sv-preset")

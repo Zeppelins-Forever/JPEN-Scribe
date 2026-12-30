@@ -13,6 +13,9 @@ MAX_BYTES = 2_000_000
 # The notes are part of every request, and must leave room in the 8k context for the subtitles and the reply.
 MAX_TOKENS = 2000
 
+# Heads the part of the AI's notes that JPEN Scribe fills in with the name of the file being processed.
+FILE_NAME_HEADING = "# File name (may hint at the title, speaker or topic, or may mean nothing)"
+
 _HTML_EXT = {".html", ".htm", ".xhtml"}
 _NOT_TEXT_EXT = {".mht", ".mhtml"}  # look like text, but are really e-mail style archives
 _NOT_TEXT_START = (b"%PDF", b"PK\x03\x04", b"{\\rtf", b"\xd0\xcf\x11\xe0")  # PDF, Word/ODF/EPUB, RTF, old Word
@@ -54,7 +57,9 @@ def read_file(file: str | Path) -> str:
     text = _decode(data, path)
     if path.suffix.lower() in _HTML_EXT or re.match(r"\s*(<\?xml[^>]*>\s*)?<(!doctype\s+html|html)\b", text, re.I):
         text = html_to_text(text)
-    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Notes saved from an earlier recording: that file's name would only mislead the AI about this one.
+    text = re.sub(rf"(?m)^{re.escape(FILE_NAME_HEADING)}[ \t]*\n.*\n*", "", text).strip()
     if not text:
         raise ScribeError(f"{path.name} has no text in it.")
     return text
