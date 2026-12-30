@@ -10,6 +10,8 @@ from typing import Callable
 from .errors import Cancelled, ScribeError
 
 _TOOLS: tuple[str, str] | None = None
+MEDIA_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".mka", ".mp4", ".mkv", ".webm",
+             ".mov", ".avi", ".wmv", ".ts", ".m4v", ".flv"}
 
 
 def find_ffmpeg() -> tuple[str, str] | None:
@@ -63,6 +65,7 @@ def _tools() -> tuple[str, str]:
 class AudioTrack:
     index: int       # absolute stream index in the file
     label: str
+    language: str = ""
 
 
 @dataclass
@@ -73,6 +76,11 @@ class MediaInfo:
     has_video: bool = False          # a real moving video (not just cover art)
     cover_index: int | None = None   # stream index of embedded cover art, if any
     subtitle_count: int = 0
+
+    @property
+    def default_track(self) -> AudioTrack:
+        """The Japanese track if one is labelled as such, else the first."""
+        return next((t for t in self.audio if t.language in ("jpn", "ja", "jp")), self.audio[0])
 
     def describe(self) -> str:
         kind = "Video" if self.has_video else "Audio"
@@ -113,7 +121,8 @@ def probe(path: Path) -> MediaInfo:
                 bits.append(tags["title"])
             if s.get("channels"):
                 bits.append(f"{s['channels']}ch")
-            info.audio.append(AudioTrack(int(s["index"]), f"Track {len(info.audio) + 1}: " + ", ".join(bits)))
+            info.audio.append(AudioTrack(int(s["index"]), f"Track {len(info.audio) + 1}: " + ", ".join(bits),
+                                         tags.get("language", "").lower()))
         elif kind == "video":
             if s.get("disposition", {}).get("attached_pic"):
                 if info.cover_index is None:

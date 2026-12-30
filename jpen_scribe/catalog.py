@@ -147,6 +147,18 @@ HELP = {
         "`Name.en.srt` and `Name.ja.srt`, which most players load automatically.\n\n"
         "Tip: you can drag a file onto the terminal window to paste its path."
     ),
+    "folder": (
+        "## A whole folder\n"
+        "Every audio and video file in the folder is processed with the same settings and notes, one after another. "
+        "Once it's running it never stops to ask anything, so you can leave it alone. A file that can't be processed, or "
+        "has no speech, doesn't hold up the rest.\n\n"
+        "**View list** shows exactly which files will be done, in what order, and what is skipped and why.\n\n"
+        "- **Include the folders inside it**: also look in subfolders.\n"
+        "- **Skip files that already have English subtitles**: leaves finished files alone, so you can stop at any time "
+        "and carry on later by pressing Start again.\n\n"
+        "The two review steps aren't offered here, since they would wait for you at every file. To check the AI's "
+        "notes afterwards, tick *Save the AI's notes to a text file*."
+    ),
     "track": (
         "## Audio track\nThis file has more than one audio track. Pick the Japanese one."
     ),
@@ -166,7 +178,30 @@ HELP = {
         "time you press Start, so you can keep editing it.\n\n"
         "Keep it to the essentials: there's room for 6,000 characters, and each Japanese character counts as three."
     ),
-    "review_context": (
+    "save-notes": (
+        "## Save the AI's notes\n"
+        "Keeps the summary, speaker list and glossary the AI wrote, as `Name.notes.txt` next to your file. If you pick "
+        "a folder instead, the names also say which folder each file came from, so none overwrite each other.\n\n"
+        "If you check the notes before translating, your changes are included. You can also save a copy by hand from that "
+        "screen, under any name.\n\n"
+        "A saved file works as a *notes file* for the next recording."
+    ),
+    "service-speech": (
+        "## Speech recognition by a service\n"
+        "**{model}** at **{host}** turns the speech into Japanese text. The audio is cut into short pieces and sent "
+        "there; nothing else is.\n\n"
+        "Finding the speech and timing the subtitles still happen on this computer, because these services don't give "
+        "word timings that are good enough. That needs about 1.8 GB of downloads and works without a GPU.\n\n"
+        "For whispered or acted voices, also try the built-in *anime-whisper*, which was made for them."
+    ),
+    "service-translate": (
+        "## Translation by a service\n"
+        "**{model}** at **{host}** reads the transcript and translates it. The Japanese text and your notes are sent "
+        "there; the audio isn't. LM Studio isn't needed.\n\n"
+        "Online services usually charge by use, and some refuse adult or violent content. Lines a service won't "
+        "translate are marked with **!**."
+    ),
+    "review_notes": (
         "## Check the AI's notes\n"
         "Before translating, the AI reads the whole transcript and writes a summary, a speaker list and a glossary. "
         "This lets you fix names or terms first, so they're right everywhere. Takes a minute; recommended."

@@ -13,6 +13,7 @@ dist/
 # Test recordings and your own notes for the AI
 test-audios/
 llm-notes*
+*.notes.txt
 
 # Audio and video (inputs, and the MKVs JPEN Scribe makes)
 *.mp3

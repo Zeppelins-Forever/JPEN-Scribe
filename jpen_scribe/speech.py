@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -184,13 +185,18 @@ def align(*args, **kwargs) -> list[list[Token] | None]:
 
 def _transcribe(wav: np.ndarray, segments: list[tuple[float, float]], model: SpeechModel, device: str,
                 notes: str, progress: Progress, cancelled: Callable[[], bool],
-                on_text: Callable[[str], None] | None = None) -> list[str]:
-    path = ensure_model(model.repo, model.label, progress, cancelled)
-    progress(0.0, f"Loading {model.label}")
+                on_text: Callable[[str], None] | None = None, client=None) -> list[str]:
+    if not client:  # `client` is a services.SpeechClient when an online service does the listening
+        path = ensure_model(model.repo, model.label, progress, cancelled)
+    progress(0.0, f"Sending audio to {client.service.host}" if client else f"Loading {model.label}")
     texts: list[str] = []
     batch = 4
     try:
-        if model.backend == "qwen":
+        if client:
+            batch = client.parallel
+            pool = ThreadPoolExecutor(batch)
+            run = lambda auds: list(pool.map(lambda a: client.transcribe(a, SR), auds))
+        elif model.backend == "qwen":
             from qwen_asr import Qwen3ASRModel
 
             asr = Qwen3ASRModel.from_pretrained(path, dtype=_dtype(device, "bfloat16"), device_map=device,

@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .catalog import CONTEXT_TOKENS
 from .errors import Cancelled, ScribeError
 
 log = logging.getLogger(__name__)
@@ -67,10 +68,89 @@ def _less_gpu(gpu: str) -> str | None:
     return next((f"{step:.2f}" for step in _GPU_STEPS if step < now), None)
 
 
-class LMStudio:
-    def __init__(self, url: str = DEFAULT_URL):
-        self.url = (url or DEFAULT_URL).rstrip("/")
+class Refused(ScribeError):
+    """The server answered with an error status."""
+
+    def __init__(self, r: httpx.Response):
+        self.status, self.body = r.status_code, r.text
+        try:
+            self.retry_after = float(r.headers.get("retry-after", ""))
+        except ValueError:
+            self.retry_after = None
+        super().__init__(f"LM Studio refused the request ({self.status}).", self.body[:500])
+
+
+class ChatClient:
+    """Asks a chat model for JSON answers and streams them. LMStudio and the online services build on this."""
+    context = CONTEXT_TOKENS    # room for the prompt and the reply together
+    max_reply = CONTEXT_TOKENS  # most tokens to ask for in one reply
+    path = "/v1/chat/completions"
+
+    def __init__(self, url: str):
+        self.url = url.rstrip("/")
         self.http = httpx.Client(timeout=httpx.Timeout(15.0, read=900.0))
+        self.cancelled: Callable[[], bool] = lambda: False
+
+    def chat_json(self, model_id: str, system: str, user: str, schema: dict, max_tokens: int = 4096,
+                  temperature: float = 0.3, think: bool = True, stream: StreamFn | None = None) -> dict:
+        """Ask for a JSON answer matching `schema`. Streams the reply so `stream(kind, text)` can show it live
+        (kind is "thinking" or "answer"). Raises Truncated if the token budget ran out before the answer ended."""
+        content, finish, usage, secs = self._complete(model_id, system, user, schema, max_tokens, temperature, think,
+                                                      stream=stream)
+        details = usage.get("completion_tokens_details") or {}
+        log.info("chat: %.0fs, finish=%s, prompt=%s, output=%s (thinking %s), think=%s", secs, finish,
+                 usage.get("prompt_tokens"), usage.get("completion_tokens"), details.get("reasoning_tokens"), think)
+        if finish == "length":
+            raise Truncated(f"ran out of tokens ({usage.get('completion_tokens')} used, "
+                            f"{details.get('reasoning_tokens')} of them thinking)")
+        return parse_json(content)
+
+    def _complete(self, *request, stream: StreamFn | None) -> tuple[str, str, dict, float]:
+        raise NotImplementedError
+
+    def _stream(self, body: dict, stream: StreamFn | None) -> tuple[str, str, dict, float]:
+        content, finish, usage, start = "", "", {}, time.time()
+        with self.http.stream("POST", self.url + self.path, json=body) as r:
+            if r.status_code >= 400:
+                r.read()
+                raise Refused(r)
+            for line in r.iter_lines():
+                if self.cancelled():
+                    raise Cancelled()  # leaving the block closes the connection, which stops the model
+                chunk = self._chunk(line)
+                if not chunk:
+                    continue
+                if chunk.get("error"):
+                    raise ScribeError("The AI reported an error.", json.dumps(chunk["error"], ensure_ascii=False)[:500])
+                usage = chunk.get("usage") or usage
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    thought = delta.get("reasoning_content") or delta.get("reasoning")
+                    if thought and stream:
+                        stream("thinking", thought)
+                    if delta.get("content"):
+                        content += delta["content"]
+                        if stream:
+                            stream("answer", delta["content"])
+                    finish = choice.get("finish_reason") or finish
+        if stream:
+            stream("end", "")
+        return content, finish, usage, time.time() - start
+
+    def _chunk(self, line: str) -> dict | None:
+        """One line of the reply stream as a dict, or None if it carries nothing."""
+        data = line[5:].strip() if line.startswith("data:") else ""
+        if not data or data == "[DONE]":
+            return None
+        try:
+            return json.loads(data)
+        except json.JSONDecodeError:
+            return None
+
+
+class LMStudio(ChatClient):
+    def __init__(self, url: str = DEFAULT_URL):
+        super().__init__(url or DEFAULT_URL)
         self._no_reasoning_cfg = False
 
     @property
@@ -259,10 +339,7 @@ class LMStudio:
         return inst[0]["id"]
 
     # ------------------------------------------------------------ chat
-    def chat_json(self, model_id: str, system: str, user: str, schema: dict, max_tokens: int = 4096,
-                  temperature: float = 0.3, think: bool = True, stream: StreamFn | None = None) -> dict:
-        """Ask for a JSON answer matching `schema`. Streams the reply so `stream(kind, text)` can show it live
-        (kind is "thinking" or "answer"). Raises Truncated if the token budget ran out before the answer ended."""
+    def _complete(self, model_id, system, user, schema, max_tokens, temperature, think, stream=None):
         body = {
             "model": model_id,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -276,56 +353,18 @@ class LMStudio:
         if not think and not self._no_reasoning_cfg:
             body["reasoning_effort"] = "none"  # skip the model's private "thinking" (much faster)
         try:
-            content, finish, usage, secs = self._stream(body, stream)
+            return self._stream(body, stream)
+        except httpx.HTTPError as e:
+            raise self._http_error(e) from e
         except ScribeError as e:
             if "reasoning" not in str(e).lower() or "reasoning_effort" not in body:
                 raise
             self._no_reasoning_cfg = True  # this model can't switch thinking off; ask normally
             body.pop("reasoning_effort")
-            content, finish, usage, secs = self._stream(body, stream)
-        details = usage.get("completion_tokens_details") or {}
-        log.info("chat: %.0fs, finish=%s, prompt=%s, output=%s (thinking %s), think=%s", secs, finish,
-                 usage.get("prompt_tokens"), usage.get("completion_tokens"), details.get("reasoning_tokens"), think)
-        if finish == "length":
-            raise Truncated(f"ran out of tokens ({usage.get('completion_tokens')} used, "
-                            f"{details.get('reasoning_tokens')} of them thinking)")
-        return parse_json(content)
-
-    def _stream(self, body: dict, stream: StreamFn | None) -> tuple[str, str, dict, float]:
-        content, finish, usage, start = "", "", {}, time.time()
-        try:
-            with self.http.stream("POST", f"{self.url}/v1/chat/completions", json=body) as r:
-                if r.status_code >= 400:
-                    r.read()
-                    raise ScribeError(f"LM Studio refused the request ({r.status_code}).", r.text[:500])
-                for line in r.iter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    if chunk.get("error"):
-                        raise ScribeError("LM Studio reported an error.", json.dumps(chunk["error"])[:500])
-                    usage = chunk.get("usage") or usage
-                    for choice in chunk.get("choices") or []:
-                        delta = choice.get("delta") or {}
-                        thought = delta.get("reasoning_content") or delta.get("reasoning")
-                        if thought and stream:
-                            stream("thinking", thought)
-                        if delta.get("content"):
-                            content += delta["content"]
-                            if stream:
-                                stream("answer", delta["content"])
-                        finish = choice.get("finish_reason") or finish
-        except httpx.HTTPError as e:
-            raise self._http_error(e) from e
-        if stream:
-            stream("end", "")
-        return content, finish, usage, time.time() - start
+            try:
+                return self._stream(body, stream)
+            except httpx.HTTPError as e2:
+                raise self._http_error(e2) from e2
 
 
 class Truncated(ValueError):

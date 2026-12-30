@@ -6,9 +6,9 @@ import time
 from difflib import SequenceMatcher
 from typing import Callable
 
-from .catalog import CONTEXT_TOKENS, ContentType
+from .catalog import ContentType
 from .errors import Cancelled, ScribeError
-from .llm import LMStudio, StreamFn, Truncated
+from .llm import ChatClient, StreamFn, Truncated
 from .subtitles import Line
 from .usernotes import estimate_tokens
 
@@ -60,7 +60,7 @@ def _format_notes(n: dict, user_notes: str) -> str:
     return "\n".join(parts).strip() + "\n"
 
 
-def build_context(llm: LMStudio, model_id: str, lines: list[Line], ct: ContentType, user_notes: str,
+def build_context(llm: ChatClient, model_id: str, lines: list[Line], ct: ContentType, user_notes: str,
                   progress: Progress, cancelled: Callable[[], bool], stream: StreamFn | None = None) -> str:
     transcript = "\n".join(ln.ja for ln in lines)
     # Long notes from the user take up room in every request, so read the transcript in smaller parts.
@@ -127,7 +127,7 @@ Notes about this recording:
 {notes}"""
 
 
-def translate_lines(llm: LMStudio, model_id: str, lines: list[Line], ct: ContentType, notes: str,
+def translate_lines(llm: ChatClient, model_id: str, lines: list[Line], ct: ContentType, notes: str,
                     honorifics: bool, done: dict[str, dict], save: Callable[[], None],
                     progress: Progress, cancelled: Callable[[], bool], think: bool = True,
                     stream: StreamFn | None = None) -> None:
@@ -170,7 +170,7 @@ def _translate_batch(llm, model_id, system, lines, ids, done, think, stream, dep
         for item in got.get("lines", []):
             if isinstance(item, dict) and item.get("id") in ids and str(item.get("en", "")).strip():
                 done[str(item["id"])] = {"ja": str(item.get("ja", "")), "en": str(item["en"])}
-    except ScribeError:
+    except (ScribeError, Cancelled):
         raise
     except Exception as e:
         log.warning("batch %d-%d failed: %s", first, last, e)
@@ -186,16 +186,16 @@ def _translate_batch(llm, model_id, system, lines, ids, done, think, stream, dep
         log.warning("giving up on lines %s", missing)
 
 
-def _budget(system: str, user: str) -> int:
+def _budget(llm: ChatClient, system: str, user: str) -> int:
     """Tokens left for the reply (thinking included) once the prompt is in the context window."""
-    return max(1024, CONTEXT_TOKENS - estimate_tokens(system + user) - 64)
+    return min(llm.max_reply, max(1024, llm.context - estimate_tokens(system + user) - 64))
 
 
-def _ask(llm: LMStudio, model_id: str, system: str, user: str, schema: dict, think: dict,
+def _ask(llm: ChatClient, model_id: str, system: str, user: str, schema: dict, think: dict,
          stream: StreamFn | None) -> dict:
     """`think` is shared across calls: {"on": bool, "misses": int}. If a model's thinking keeps running past
     the token budget, thinking is switched off for the rest of the job instead of wasting minutes every batch."""
-    budget = _budget(system, user)
+    budget = _budget(llm, system, user)
     try:
         return llm.chat_json(model_id, system, user, schema, max_tokens=budget, think=think["on"], stream=stream)
     except Truncated as e:

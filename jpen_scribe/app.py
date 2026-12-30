@@ -2,10 +2,9 @@
 
 import asyncio
 import logging
-import os
-import subprocess
-import sys
 import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 
 from rich.text import Text
@@ -15,135 +14,26 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from rich.cells import cell_len
-from textual.widgets import (Button, Checkbox, Collapsible, DataTable, DirectoryTree, Footer, Header, Input, Label, Log,
-                             Markdown, ProgressBar, RadioButton, RadioSet, RichLog, Select, Static, TextArea)
+from rich.markup import escape
+from textual.widgets import (Button, Checkbox, Collapsible, DataTable, Footer, Header, Input, Label, Log, Markdown,
+                             ProgressBar, RadioButton, RadioSet, RichLog, Select, Static, TextArea)
+from textual.worker import get_current_worker
 
-from . import config, hardware, media
+from . import config, hardware, media, services
+from .batch import Item, Scan, notes_path, run_batch, scan
 from .catalog import (ALIGNER_VRAM_GB, CONTENT_TYPES, CONTEXT_TOKENS, HELP, SPEECH_MODELS, TRANSLATOR_MODELS,
                       recommended_translator)
+from .dialogs import Confirm, FileList, FilePicker, ServiceSetup, clean_path, open_folder
 from .errors import Cancelled, ScribeError
 from .llm import DEFAULT_URL, LMStudio, install_command
-from .pipeline import STAGES, JobSettings, output_paths, run_job
+from .pipeline import STAGES, JobSettings, output_paths, run_job, save_text
+from .services import SERVICE
 from .subtitles import Line
 from .usernotes import NOTES_EXT, combine
 
 log = logging.getLogger(__name__)
-MEDIA_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".mka", ".mp4", ".mkv", ".webm",
-             ".mov", ".avi", ".wmv", ".ts", ".m4v", ".flv"}
 LONG_FILE_S = 300
-
-
-def clean_path(text: str) -> str:
-    """Tidy a pasted / drag-and-dropped path."""
-    t = text.strip().strip("'\"").strip()
-    if t.startswith("& "):  # PowerShell drag-and-drop adds this
-        t = t[2:].strip().strip("'\"")
-    if sys.platform != "win32":
-        t = t.replace("\\ ", " ")
-    return os.path.expanduser(t)
-
-
-def open_folder(path: Path) -> None:
-    try:
-        if sys.platform == "win32":
-            os.startfile(path)  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(path)])
-        else:
-            subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as e:
-        log.warning("couldn't open %s: %s", path, e)
-
-
-# ======================================================================== dialogs
-
-class Confirm(ModalScreen[str]):
-    """A question with buttons. Returns the chosen button's value; Escape returns the last one."""
-
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
-
-    def __init__(self, title: str, body: str, buttons: list[tuple[str, str, str]], tone: str = "warning"):
-        super().__init__()
-        self.title_text, self.body, self.buttons, self.tone = title, body, buttons, tone
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="dialog", classes=self.tone):
-            yield Label(self.title_text, id="dialog-title")
-            yield Markdown(self.body)
-            with Horizontal(id="dialog-buttons"):
-                for label, value, variant in self.buttons:
-                    yield Button(label, variant=variant, name=value)
-
-    def on_mount(self) -> None:
-        self.query(Button).last().focus()  # the safest choice is last and focused
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.name)
-
-    def action_cancel(self) -> None:
-        self.dismiss(self.buttons[-1][1])
-
-
-class PickerTree(DirectoryTree):
-    def __init__(self, path: Path, extensions: set[str], **kw):
-        self.extensions = extensions
-        super().__init__(path, **kw)
-
-    def filter_paths(self, paths):
-        return [p for p in paths if not p.name.startswith(".")
-                and (p.is_dir() or p.suffix.lower() in self.extensions)]
-
-
-class FilePicker(ModalScreen[Path | None]):
-    BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("backspace", "up", "Up a folder", show=True)]
-
-    def __init__(self, start: Path, title: str = "Choose an audio or video file", extensions: set[str] = MEDIA_EXT):
-        super().__init__()
-        self.start = start if start.is_dir() else Path.home()
-        self.title_text, self.extensions = title, extensions
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="picker"):
-            yield Label(self.title_text, id="dialog-title")
-            yield Input(str(self.start), id="picker-path",
-                        placeholder="Type a folder (e.g. D:\\) and press Enter")
-            yield PickerTree(self.start, self.extensions, id="picker-tree")
-            with Horizontal(id="dialog-buttons"):
-                yield Button("Up a folder", name="up")
-                yield Button("Cancel", name="cancel")
-
-    def on_mount(self) -> None:
-        self.query_one(PickerTree).focus()
-
-    def _go(self, folder: Path) -> None:
-        tree = self.query_one(PickerTree)
-        tree.path = folder
-        self.query_one("#picker-path", Input).value = str(folder)
-
-    @on(Input.Submitted, "#picker-path")
-    def typed(self, event: Input.Submitted) -> None:
-        p = Path(clean_path(event.value))
-        if p.is_file():
-            self.dismiss(p)
-        elif p.is_dir():
-            self._go(p)
-        else:
-            self.notify("That folder doesn't exist.", severity="error")
-
-    @on(DirectoryTree.FileSelected)
-    def picked(self, event: DirectoryTree.FileSelected) -> None:
-        self.dismiss(event.path)
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.action_up() if event.button.name == "up" else self.dismiss(None)
-
-    def action_up(self) -> None:
-        cur = Path(self.query_one(PickerTree).path)
-        if cur.parent != cur:
-            self._go(cur.parent)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
+SETUP = "setup-service"  # the menu entry that opens the AI service window
 
 
 # ======================================================================== setup screen
@@ -181,7 +71,10 @@ class SetupScreen(Screen):
         self.lm_status = "checking"
         self.lm_models: list[dict] = []
         self.estimates: dict[str, float] = {}  # LM Studio's own memory estimates for downloaded models
-        self.speech_touched = False   # user picked a speech model by hand
+        self.speech_touched = self.cfg.get("speech") == SERVICE  # user picked a speech model by hand
+        self.services = {p: services.load(self.cfg, p) for p in ("speech", "translate")}
+        self.chosen = {"speech": "", "translator": ""}  # last real choice, to go back to if service setup is cancelled
+        self.scan: Scan | None = None  # what's in the chosen folder
         self.help_key = "path"
 
     def compose(self) -> ComposeResult:
@@ -189,12 +82,19 @@ class SetupScreen(Screen):
         yield Static("Checking your hardware...", id="hw")
         with Horizontal(id="main"):
             with VerticalScroll(id="form"):
-                yield Label("Audio or video file", classes="field")
+                yield Label("Audio or video file", classes="field", id="path-label")
                 with Horizontal(classes="file-row"):
                     yield Input(placeholder="Paste or drag a file here, or press Browse", id="path",
                                 tooltip="Any audio or video file. Your file is never modified.")
                     yield Button("Browse...", id="browse")
-                yield Static("", id="fileinfo")
+                with Horizontal(classes="file-row"):
+                    yield Static("", id="fileinfo")
+                    yield Button("View list", id="view-list", compact=True, classes="hidden")
+                yield Checkbox("Process a whole folder", id="folder", tooltip="Do many files in one go, unattended.")
+                yield Checkbox("Include the folders inside it", id="recursive", classes="folder-only hidden",
+                               value=self.cfg.get("recursive", True))
+                yield Checkbox("Skip files that already have English subtitles", id="skip-done",
+                               classes="folder-only hidden", value=self.cfg.get("skip_done", True))
                 yield Select([("Track 1", 0)], id="track", prompt="Audio track", allow_blank=False, classes="hidden")
                 yield Label("What kind of audio is it?", classes="field")
                 with RadioSet(id="content"):
@@ -204,7 +104,7 @@ class SetupScreen(Screen):
                 yield Label("Speech recognition model", classes="field")
                 yield Select([("Checking your hardware...", "")], id="speech", allow_blank=False,
                              tooltip="Turns the Japanese speech into Japanese text. ★ = recommended for this content.")
-                yield Label("Translation model (runs in LM Studio)", classes="field")
+                yield Label("Translation model", classes="field")
                 yield Select([("Checking your hardware...", "")], id="translator", allow_blank=False,
                              tooltip="Translates the Japanese text into English. ★ = recommended for your GPU.")
                 yield Label("Notes for the AI (optional, but helps a lot)", classes="field")
@@ -215,6 +115,12 @@ class SetupScreen(Screen):
                                 id="notes-file", tooltip="For longer notes, or ones you reuse. Your file is only read.")
                     yield Button("Browse...", id="browse-notes")
                 yield Static("", id="notes-info")
+                yield Checkbox("Save the AI's notes to a text file", id="save-notes",
+                               value=self.cfg.get("save_notes", False))
+                with Horizontal(id="notes-dir-row", classes="file-row"):
+                    yield Input(self.cfg.get("notes_dir", ""), id="notes-dir",
+                                placeholder="Folder (empty: next to each file)")
+                    yield Button("Browse...", id="browse-notes-dir")
                 yield Checkbox("Let me check the AI's notes before translating", id="review_notes",
                                value=self.cfg.get("review_notes", True))
                 yield Checkbox("Let me review the translation before saving", id="review_lines",
@@ -237,7 +143,9 @@ class SetupScreen(Screen):
     def on_mount(self) -> None:
         self.app.sub_title = "Japanese → English subtitles"
         self.detect_environment()
+        self.query_one("#notes-dir-row").set_class(not self.cfg.get("save_notes", False), "hidden")
         if self.initial:
+            self.query_one("#folder", Checkbox).value = self.initial.is_dir()
             self.query_one("#path", Input).value = str(self.initial)
         self.query_one("#path", Input).focus()
         self._check_notes()
@@ -330,8 +238,17 @@ class SetupScreen(Screen):
         for m in SPEECH_MODELS.values():
             fit = "" if free is None else ("" if free >= m.vram_gb else "  · CPU (slow)")
             opts.append((("★ " if m.key == rec else "  ") + f"{m.label}  · ~{m.vram_gb:.0f} GB{fit}", m.key))
-        keep = sel.value if self.speech_touched and sel.value in SPEECH_MODELS else rec
+        opts += self._service_options("speech")
+        wanted = self.chosen["speech"] or self.cfg.get("speech")
+        keep = wanted if self.speech_touched and wanted in [k for _, k in opts] else rec
         set_select(sel, opts, keep)
+        self.chosen["speech"] = keep
+
+    def _service_options(self, purpose: str) -> list[tuple[str, str]]:
+        s = self.services[purpose]
+        if s:
+            return [(f"  {s.name}", SERVICE), ("  Change the AI service...", SETUP)]
+        return [("  Use an online or other AI service...", SETUP)]
 
     def _translator_sizes(self) -> dict[str, float]:
         """Model key -> size in GB (downloaded models use their real size)."""
@@ -358,8 +275,12 @@ class SetupScreen(Screen):
             mark = {"gpu": "✓", "partial": "⚠", "none": "✗"}[fit.level]
             dl = " · downloaded" if self._is_downloaded(k) else f" · {sizes[k]:.0f} GB download"
             opts.append((("★ " if k == rec else "  ") + f"{name}  {mark} {fit.text}{dl}", k))
-        current = sel.value if sel.value in keys else self.cfg.get("translator", rec)
+        opts += self._service_options("translate")
+        keys += [SERVICE] if self.services["translate"] else []
+        current = self.chosen["translator"] or self.cfg.get("translator", rec)
         set_select(sel, opts, current if current in keys else rec)
+        if current in keys or self.lm_status not in ("checking", "starting"):  # else it may be listed once LM Studio is up
+            self.chosen["translator"] = sel.value
         if self.help_key == "translator":
             self._show_help("translator")
 
@@ -370,12 +291,35 @@ class SetupScreen(Screen):
 
     @on(Select.Changed, "#speech")
     def speech_changed(self) -> None:
-        self.speech_touched = True
-        self._show_help("speech")
+        by_hand = self.query_one("#speech", Select).value != self.chosen["speech"]  # not just filled in by us
+        if self._picked("speech", "speech"):
+            self.speech_touched = self.speech_touched or by_hand
+            self._show_help("speech")
+
+    def _picked(self, field: str, purpose: str) -> bool:
+        """Remember the choice in a model menu, or open the service window if that's what was chosen (False)."""
+        value = self.query_one(f"#{field}", Select).value
+        if value != SETUP:
+            self.chosen[field] = value
+            return True
+
+        def done(s: services.Service | None):
+            if s:
+                self.services[purpose] = s
+                services.remember(self.cfg, s)
+                config.save(self.cfg)
+                self.chosen[field] = SERVICE
+                self.speech_touched = self.speech_touched or field == "speech"
+            self._fill_speech() if field == "speech" else self._fill_translators()
+            self._show_help(field)
+
+        self.app.push_screen(ServiceSetup(purpose, self.services[purpose]), done)
+        return False
 
     @on(Select.Changed, "#translator")
     def translator_changed(self) -> None:
-        self._show_help("translator")
+        if self._picked("translator", "translate"):
+            self._show_help("translator")
 
     @on(Input.Changed, "#lmurl")
     def lmurl_changed(self) -> None:
@@ -397,9 +341,11 @@ class SetupScreen(Screen):
     def on_descendant_focus(self, event) -> None:
         node = event.widget
         while node is not None and node is not self:
-            if node.id in ("path", "browse", "track", "content", "speech", "translator", "notes", "notes-file",
-                           "browse-notes", "review_notes", "review_lines", "honorifics", "think", "mkv", "embed", "lmurl"):
-                self._show_help({"browse": "path", "notes-file": "notes", "browse-notes": "notes"}.get(node.id, node.id))
+            key = {"browse": "path", "view-list": "folder", "recursive": "folder", "skip-done": "folder",
+                   "notes-file": "notes", "browse-notes": "notes", "notes-dir": "save-notes",
+                   "browse-notes-dir": "save-notes"}.get(node.id, node.id)
+            if key in ("speech", "translator") or key in HELP:
+                self._show_help("folder" if key == "path" and self._folder_mode() else key)
                 return
             node = node.parent
 
@@ -415,6 +361,8 @@ class SetupScreen(Screen):
 
     def _speech_help(self) -> str:
         rec = CONTENT_TYPES[self._content()].speech_model
+        if self.chosen["speech"] == SERVICE:
+            return self._service_help("speech")
         rows = ["## Speech recognition model",
                 "Writes down the Japanese. A separate timing model (Qwen3-ForcedAligner) then lines each word up "
                 "with the audio, so subtitles start and end with the speech.\n"]
@@ -434,6 +382,8 @@ class SetupScreen(Screen):
         return "\n".join(rows)
 
     def _translator_help(self) -> str:
+        if self.chosen["translator"] == SERVICE:
+            return self._service_help("translate")
         rows = ["## Translation model",
                 "Runs in **LM Studio** (or its background engine, llmster). It first reads the whole transcript "
                 "to write notes (summary, speakers, glossary), then translates in overlapping batches so it "
@@ -453,17 +403,63 @@ class SetupScreen(Screen):
                         f"**{self.hw.ram_free_gb:.0f} GB** free RAM.")
         return "\n".join(rows)
 
-    # ---------------------------------------------------------------- file
+    def _service_help(self, purpose: str) -> str:
+        s = self.services[purpose]
+        text = HELP["service-" + purpose].format(host=s.host, model=s.model)
+        return text + "\n\nTo change it, open the menu and choose *Change the AI service*."
+
+    # ---------------------------------------------------------------- file or folder
+    def _folder_mode(self) -> bool:
+        return self.query_one("#folder", Checkbox).value
+
+    def _path(self) -> Path | None:
+        text = clean_path(self.query_one("#path", Input).value)
+        return Path(text) if text else None
+
+    @on(Checkbox.Changed, "#folder")
+    def folder_toggled(self) -> None:
+        on_ = self._folder_mode()
+        self.query(".folder-only").set_class(not on_, "hidden")
+        for one_file_only in ("#review_notes", "#review_lines"):
+            self.query_one(one_file_only).set_class(on_, "hidden")
+        self.query_one("#track").add_class("hidden")  # comes back when a file with several tracks is chosen
+        self.query_one("#path-label", Label).update("Folder of audio or video files" if on_ else "Audio or video file")
+        box, p = self.query_one("#path", Input), self._path()
+        box.placeholder = "Paste or drag a folder here, or press Browse" if on_ else \
+            "Paste or drag a file here, or press Browse"
+        self._show_help("folder" if on_ else "path")
+        if on_ and p and p.is_file():
+            box.value = str(p.parent)  # triggers the scan
+        else:
+            self._probe_current()
+
+    @on(Checkbox.Changed, "#recursive")
+    def recursive_toggled(self) -> None:
+        if self._folder_mode():
+            self._probe_current()
+
+    @on(Checkbox.Changed, "#skip-done")
+    def skip_done_toggled(self) -> None:
+        if self.scan:
+            self._set_scan(self.scan)
+
+    @on(Button.Pressed, "#view-list")
+    def view_list(self) -> None:
+        if self.scan:
+            self.app.push_screen(FileList(self.scan, self.query_one("#skip-done", Checkbox).value))
+
     @on(Button.Pressed, "#browse")
     def action_browse(self) -> None:
-        cur = Path(clean_path(self.query_one("#path", Input).value or "")).parent
-        start = cur if str(cur) not in ("", ".") and cur.is_dir() else Path(self.cfg.get("last_dir", Path.home()))
+        p = self._path()
+        cur = p if p and p.is_dir() else p.parent if p else None
+        start = cur if cur and cur.is_dir() else Path(self.cfg.get("last_dir", Path.home()))
 
         def chosen(p: Path | None):
             if p:
                 self.query_one("#path", Input).value = str(p)
 
-        self.app.push_screen(FilePicker(start), chosen)
+        self.app.push_screen(FilePicker(start, "Choose a folder of audio or video files", mode="folder")
+                             if self._folder_mode() else FilePicker(start), chosen)
 
     @on(Button.Pressed, "#browse-notes")
     def browse_notes(self) -> None:
@@ -479,6 +475,22 @@ class SetupScreen(Screen):
                 self.query_one("#notes-file", Input).value = str(p)
 
         self.app.push_screen(FilePicker(cur, "Choose a notes file (text, Markdown, HTML)", NOTES_EXT), chosen)
+
+    @on(Checkbox.Changed, "#save-notes")
+    def save_notes_toggled(self, event: Checkbox.Changed) -> None:
+        self.query_one("#notes-dir-row").set_class(not event.value, "hidden")
+
+    @on(Button.Pressed, "#browse-notes-dir")
+    def browse_notes_dir(self) -> None:
+        box, p = self.query_one("#notes-dir", Input), self._path()
+        cur = Path(clean_path(box.value)) if box.value.strip() else p if p and p.is_dir() else p.parent if p else None
+        start = cur if cur and cur.is_dir() else Path(self.cfg.get("last_dir", Path.home()))
+
+        def chosen(folder: Path | None):
+            if folder:
+                box.value = str(folder)
+
+        self.app.push_screen(FilePicker(start, "Choose where to save the AI's notes", mode="folder"), chosen)
 
     def _notes(self) -> str:
         """The typed notes and the notes file together. Raises ScribeError if the file can't be used."""
@@ -503,11 +515,26 @@ class SetupScreen(Screen):
         self._probe_current()
 
     def _probe_current(self) -> None:
-        self.info = None
-        self.query_one("#start", Button).disabled = True
-        p = Path(clean_path(self.query_one("#path", Input).value))
-        if not str(p) or str(p) == ".":
+        self.info = self.scan = None
+        start = self.query_one("#start", Button)
+        start.disabled, start.label = True, "Start"
+        self.query_one("#view-list").add_class("hidden")
+        self.workers.cancel_group(self, "probe")
+        p, folder_mode = self._path(), self._folder_mode()
+        if not p:
             self.query_one("#fileinfo", Static).update("")
+            return
+        if p.is_dir() if not folder_mode else p.is_file():
+            self.query_one("#fileinfo", Static).update(
+                "[yellow]That's a folder. Tick the box below to process everything in it.[/]" if not folder_mode else
+                "[yellow]That's a file. Untick the box below to process just this one.[/]")
+            return
+        if folder_mode:
+            if p.is_dir():
+                self.query_one("#fileinfo", Static).update("[dim]Looking for audio and video...[/]")
+                self.scan_folder(p, self.query_one("#recursive", Checkbox).value)
+            else:
+                self.query_one("#fileinfo", Static).update("[dim]No folder at that path yet.[/]")
             return
         if not p.is_file():
             self.query_one("#fileinfo", Static).update("[dim]No file at that path yet.[/]")
@@ -526,7 +553,45 @@ class SetupScreen(Screen):
             self.app.call_from_thread(self._set_info, info)
         except ScribeError as e:
             self.app.call_from_thread(self.query_one("#fileinfo", Static).update,
-                                      f"[red]{e.message}[/] {e.hint}")
+                                      Text.assemble((e.message, "red"), " ", e.hint))
+
+    @work(thread=True, exclusive=True, group="probe")
+    def scan_folder(self, folder: Path, recursive: bool) -> None:
+        worker, say = get_current_worker(), self.query_one("#fileinfo", Static).update
+        time.sleep(0.4)  # wait until typing pauses
+        shown = 0.0
+
+        def progress(n: int, total: int):
+            nonlocal shown
+            if time.time() - shown > 0.3 and not worker.is_cancelled:
+                shown = time.time()
+                self.app.call_from_thread(say, f"[dim]Checking files... {n}/{total}[/]")
+
+        try:
+            if worker.is_cancelled:
+                return
+            if not media.find_ffmpeg():
+                self.app.call_from_thread(say, "[yellow]Waiting for ffmpeg...[/]")
+                return
+            found = scan(folder, recursive, progress, lambda: worker.is_cancelled)
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._set_scan, found)
+        except Cancelled:
+            pass
+
+    def _set_scan(self, found: Scan) -> None:
+        self.scan = found
+        todo = found.todo(self.query_one("#skip-done", Checkbox).value)
+        length = media.fmt_duration(sum(i.info.duration for i in todo))
+        left_out = len(found.items) - len(todo) + len(found.skipped)
+        text = f"[green]✓[/] {_files(len(todo))} to process · {length}" if todo else "[yellow]Nothing to process here.[/]"
+        self.query_one("#fileinfo", Static).update(text + (f"  [dim]({left_out} skipped)[/]" if left_out else ""))
+        self.query_one("#view-list").set_class(not (found.items or found.skipped), "hidden")
+        videos = [i.info.has_video for i in todo]
+        self.query_one("#mkv").set_class(bool(videos) and all(videos), "hidden")
+        self.query_one("#embed").set_class(not any(videos), "hidden")
+        start = self.query_one("#start", Button)
+        start.disabled, start.label = not todo, f"Start ({_files(len(todo))})" if todo else "Start"
 
     def _set_info(self, info: media.MediaInfo) -> None:
         self.info = info
@@ -535,7 +600,7 @@ class SetupScreen(Screen):
             text += "  [dim](long file: processed in pieces split at pauses)[/]"
         self.query_one("#fileinfo", Static).update(text)
         track = self.query_one("#track", Select)
-        set_select(track, [(t.label, t.index) for t in info.audio], info.audio[0].index)
+        set_select(track, [(t.label, t.index) for t in info.audio], info.default_track.index)
         track.set_class(len(info.audio) < 2, "hidden")
         self.query_one("#mkv").set_class(info.has_video, "hidden")
         self.query_one("#embed").set_class(not info.has_video, "hidden")
@@ -547,8 +612,9 @@ class SetupScreen(Screen):
         self.action_start()
 
     def action_start(self) -> None:
-        if self.info and self.hw:
-            self.start_job()
+        if (self.info or self.scan) and self.hw:
+            if not self.query_one("#start", Button).disabled:
+                self.start_job()
         elif not self.hw:
             self.notify("Still checking your hardware, one moment...")
 
@@ -556,7 +622,11 @@ class SetupScreen(Screen):
         self.cfg.update(content=s.content, translator=s.translator, review_notes=s.review_notes,
                         review_lines=s.review_lines, honorifics=s.honorifics, think=s.think,
                         mkv=self.query_one("#mkv", Checkbox).value, embed=s.embed_video,
-                        lmstudio_url=s.lmstudio_url, last_dir=str(s.source.parent))
+                        lmstudio_url=s.lmstudio_url, last_dir=str(self.scan.folder if self.scan else s.source.parent),
+                        speech=SERVICE if s.speech_service else "", recursive=self.query_one("#recursive", Checkbox).value,
+                        skip_done=self.query_one("#skip-done", Checkbox).value,
+                        save_notes=self.query_one("#save-notes", Checkbox).value,
+                        notes_dir=self.query_one("#notes-dir", Input).value.strip())
         config.save(self.cfg)
 
     async def _ask(self, title, body, buttons, tone="warning") -> str:
@@ -567,51 +637,104 @@ class SetupScreen(Screen):
         # Re-measure memory: other programs (or a previous job) may have changed what's free since startup.
         self.hw = await asyncio.to_thread(hardware.detect)
         self._refresh_status()
-        info, hw = self.info, self.hw
-        q = self.query_one
+        q, checked = self.query_one, lambda name: self.query_one(f"#{name}", Checkbox).value
+        found = self.scan if self._folder_mode() else None
+        items = found.todo(checked("skip-done")) if found else []
+        if not items and not self.info:
+            return
+        info = items[0].info if items else self.info
         try:
             notes = self._notes()  # read the file now, so edits made since it was picked count
         except ScribeError as e:
             await self._ask("There's a problem with the notes", f"{e.message}\n\n{e.hint}", [("OK", "no", "primary")],
                             "error")
             return
+        notes_dir = clean_path(q("#notes-dir", Input).value)
+        notes_dir = Path(notes_dir).absolute() if notes_dir else None
         s = JobSettings(
-            source=info.path, audio_index=q("#track", Select).value, content=self._content(),
-            speech_model=q("#speech", Select).value, translator=q("#translator", Select).value,
-            notes=notes, review_notes=q("#review_notes", Checkbox).value,
-            review_lines=q("#review_lines", Checkbox).value, honorifics=q("#honorifics", Checkbox).value,
-            think=q("#think", Checkbox).value,
-            make_mkv=q("#mkv", Checkbox).value, embed_video=q("#embed", Checkbox).value,
-            lmstudio_url=self._lm_url(),
+            source=info.path, audio_index=info.default_track.index if found else q("#track", Select).value,
+            content=self._content(), speech_model=q("#speech", Select).value, translator=q("#translator", Select).value,
+            notes=notes, review_notes=checked("review_notes") and not found,
+            review_lines=checked("review_lines") and not found, honorifics=checked("honorifics"), think=checked("think"),
+            make_mkv=checked("mkv"), embed_video=checked("embed"), lmstudio_url=self._lm_url(),
+            speech_service=self.services["speech"] if q("#speech", Select).value == SERVICE else None,
+            translate_service=self.services["translate"] if q("#translator", Select).value == SERVICE else None,
+            notes_file=notes_path(info.path, notes_dir) if checked("save-notes") else None,
         )
         go_on = ("Continue", "yes", "primary")
         cancel = ("Cancel", "no", "default")
 
+        if found:
+            redo = sum(i.done for i in items)
+            if redo and await self._ask(
+                    "Replace existing subtitles?", f"{_files(redo)} in this folder already have English subtitles. They "
+                    "will be done again and replaced.\n\nTo leave them alone, go back and tick *Skip files that already "
+                    "have English subtitles*.", [("Replace them", "yes", "warning"), cancel]) != "yes":
+                return
+        elif not await self._confirm_file(s, info, go_on, cancel):
+            return
+        if not await (self._check_services(s) if s.speech_service or s.translate_service else asyncio.sleep(0, True)):
+            return
+
+        # speech model memory
+        sm = s.speech
+        s.speech_device, warn = hardware.speech_device(self.hw, max(sm.vram_gb, ALIGNER_VRAM_GB))
+        if warn and not s.speech_service and await self._ask("Speech recognition will be slow", warn,
+                                                             [go_on, cancel]) != "yes":
+            return
+        if not s.translate_service and not await self._check_translator(s, cancel):
+            return
+
+        self._save_cfg(s)
+        if not found:
+            self.app.push_screen(RunScreen(s, info))
+            return
+
+        def for_item(item: Item) -> JobSettings:
+            return replace(s, source=item.info.path, audio_index=item.info.default_track.index,
+                           notes_file=notes_path(item.info.path, notes_dir, found.folder) if s.notes_file else None)
+
+        def back(_):
+            self._probe_current()  # some files are done now
+
+        self.app.push_screen(BatchScreen(s, items, found.folder, for_item), back)
+
+    async def _confirm_file(self, s: JobSettings, info: media.MediaInfo, go_on, cancel) -> bool:
         # existing output files
         existing = [p for p in output_paths(s, info).values() if p.exists()]
         if existing:
             names = "\n".join(f"- `{p.name}`" for p in existing)
-            if await self._ask("Replace existing files?", f"These already exist next to your file:\n\n{names}",
+            if await self._ask("Replace existing files?", f"These already exist:\n\n{names}",
                                [("Replace them", "yes", "warning"), cancel]) != "yes":
-                return
+                return False
 
         # long files are processed in pieces
-        if info.duration > LONG_FILE_S:
-            if await self._ask(
-                    "Long file: process it in pieces?",
-                    f"This file is **{media.fmt_duration(info.duration)}** long. The timing model can only handle "
-                    "about 5 minutes at once, so JPEN Scribe will work through it in short pieces, cut **only in "
-                    "pauses between speech**.\n\nYour original file isn't cut or changed. The pieces are "
-                    "temporary, and each subtitle is timed against the original file, so the result has no "
-                    "seams.", [go_on, cancel], "info") != "yes":
-                return
+        return info.duration <= LONG_FILE_S or await self._ask(
+            "Long file: process it in pieces?",
+            f"This file is **{media.fmt_duration(info.duration)}** long. The timing model can only handle "
+            "about 5 minutes at once, so JPEN Scribe will work through it in short pieces, cut **only in "
+            "pauses between speech**.\n\nYour original file isn't cut or changed. The pieces are "
+            "temporary, and each subtitle is timed against the original file, so the result has no "
+            "seams.", [go_on, cancel], "info") == "yes"
 
-        # speech model memory
-        sm = SPEECH_MODELS[s.speech_model]
-        s.speech_device, warn = hardware.speech_device(hw, max(sm.vram_gb, ALIGNER_VRAM_GB))
-        if warn and await self._ask("Speech recognition will be slow", warn, [go_on, cancel]) != "yes":
-            return
+    async def _check_services(self, s: JobSettings) -> bool:
+        """Try the AI services now, so a wrong key doesn't come up only after minutes of other work."""
+        for service in (s.speech_service, s.translate_service):
+            if not service:
+                continue
+            self.notify(f"Checking {service.host}...")
+            try:
+                await asyncio.to_thread(services.test, service)
+            except ScribeError as e:
+                await self._ask("The AI service isn't working", f"**{service.name}**\n\n{e.message}\n\n{e.hint}\n\n"
+                                "To change its settings, open the model menu and choose *Change the AI service*.",
+                                [("OK", "no", "primary")], "error")
+                return False
+        return True
 
+    async def _check_translator(self, s: JobSettings, cancel) -> bool:
+        """Is LM Studio there, and will the chosen model fit? Asks about anything that needs a decision."""
+        hw = self.hw
         # LM Studio itself
         lm = LMStudio(s.lmstudio_url)
         status = self.lm_status if self.lm_status in ("running", "missing") else lm.status()
@@ -620,7 +743,7 @@ class SetupScreen(Screen):
                             f"Nothing answered at `{lm.url}`. Make sure LM Studio is running there with its "
                             "server turned on, or fix the address under Advanced.", [("OK", "no", "primary")],
                             "error")
-            return
+            return False
         if status == "missing":
             size = TRANSLATOR_MODELS.get(s.translator)
             extra = f"\n\nIt will then download **{size.label}** ({size.download_gb:.0f} GB)." if size else ""
@@ -632,7 +755,7 @@ class SetupScreen(Screen):
                     "\n\n(If you'd rather use the LM Studio desktop app, install that instead and restart "
                     "JPEN Scribe; both work.)",
                     [("Install", "yes", "primary"), cancel], "info") != "yes":
-                return
+                return False
             s.install_llmster = True
 
         # translation model memory
@@ -648,7 +771,7 @@ class SetupScreen(Screen):
                         f"({fit.text}).\n\nThat works, but translation will be **several times slower**. "
                         "A smaller model would be faster. Continue anyway?",
                         [("Continue anyway", "yes", "warning"), ("Pick another model", "no", "default")]) != "yes":
-                    return
+                    return False
             elif fit.level == "none":
                 if await self._ask(
                         "This model won't fit in memory",
@@ -658,17 +781,19 @@ class SetupScreen(Screen):
                         "not advisable.** Are you REALLY sure?",
                         [("Yes, try anyway", "yes", "error"), ("No, pick another model", "no", "primary")],
                         "error") != "yes":
-                    return
+                    return False
             if status == "running" and not self._is_downloaded(s.translator) and s.translator in TRANSLATOR_MODELS:
                 m = TRANSLATOR_MODELS[s.translator]
                 if await self._ask("Download the translation model?",
                                    f"**{m.label}** isn't downloaded yet. It's about **{m.download_gb:.0f} GB** and "
                                    "only needs downloading once.", [("Download", "yes", "primary"), cancel],
                                    "info") != "yes":
-                    return
+                    return False
+        return True
 
-        self._save_cfg(s)
-        self.app.push_screen(RunScreen(s, info))
+
+def _files(n: int) -> str:
+    return "1 file" if n == 1 else f"{n} files"
 
 
 # ======================================================================== running
@@ -689,7 +814,11 @@ class Bridge:
         self.app.call_from_thread(self.s.set_progress, frac, text)
 
     def log(self, text):
-        self.app.call_from_thread(self.s.write, text)
+        self.app.call_from_thread(self.s.write, escape(text))  # file names may contain [brackets]
+
+    def warn(self, text):
+        self.warning = text
+        self.app.call_from_thread(self.s.write, f"[yellow]Note: {escape(text)}[/]")
 
     def cancelled(self):
         return self.cancel.is_set()
@@ -719,7 +848,7 @@ class Bridge:
         return box.get("r")
 
     def review_notes(self, notes):
-        return self._wait_for(NotesReview(notes))
+        return self._wait_for(NotesReview(notes, notes_path(self.s.settings.source)))
 
     def review_lines(self, lines):
         return bool(self._wait_for(LinesReview(lines)))
@@ -738,13 +867,12 @@ class RunScreen(Screen):
         self._ai_col = 0    # cursor column in the live AI view, for wrapping
 
     def compose(self) -> ComposeResult:
-        s = self.settings
         yield Header()
-        yield Static(f"[b]{s.source.name}[/]  ·  {self.info.describe()}  ·  "
-                     f"{SPEECH_MODELS[s.speech_model].label} → {s.translator}", id="job-title")
+        yield Static(self._title(), id="job-title")
         with Horizontal(id="run-main"):
             yield Static(id="stages")
             with Vertical(id="run-right"):
+                yield from self.compose_files()
                 yield Label("", id="ptext")
                 yield ProgressBar(id="pbar", show_eta=False)
                 yield Label("Progress  [dim](press A for live AI output)[/]", id="view-title")
@@ -754,11 +882,23 @@ class RunScreen(Screen):
             yield Button("Show AI output", id="toggle-ai")
             yield Button("Cancel", id="cancel", variant="error")
             yield Button("Back", id="back", classes="hidden")
+            yield Button("Open folder", id="openfolder", classes="hidden")
             yield Button("Open log file", id="openlog", classes="hidden")
         yield Footer()
 
-    def on_mount(self) -> None:
-        self.bridge = Bridge(self)
+    def _title(self) -> Text:
+        s = self.settings
+        return Text.assemble((s.source.name, "bold"), f"  ·  {self.info.describe()}  ·  {s.speech.label} → "
+                             f"{s.translator_name}")
+
+    def compose_files(self) -> ComposeResult:
+        yield from ()  # BatchScreen shows its list of files here
+
+    def make_bridge(self) -> Bridge:
+        return Bridge(self)
+
+    def on_mount(self) -> None:  # Textual also calls this for BatchScreen, so that only overrides make_bridge
+        self.bridge = self.make_bridge()
         self._draw_stages()
         self.set_interval(0.2, self._drain_ai)
         self.run_pipeline()
@@ -835,7 +975,7 @@ class RunScreen(Screen):
         self._draw_stages()
 
     def set_progress(self, frac: float | None, text: str) -> None:
-        self.query_one("#ptext", Label).update(text)
+        self.query_one("#ptext", Label).update(Text(text))
         bar = self.query_one("#pbar", ProgressBar)
         if frac is None:
             bar.update(total=None)
@@ -873,10 +1013,10 @@ class RunScreen(Screen):
             if v == "running":
                 self.states[k] = "failed"
         self._draw_stages()
-        self.write(f"\n[bold red]{message}[/]")
+        self.write(f"\n[bold red]{escape(message)}[/]")
         if hint:
-            self.write(hint)
-        self.query_one("#ptext", Label).update(message)
+            self.write(escape(hint))
+        self.query_one("#ptext", Label).update(Text(message))
         self.query_one("#pbar", ProgressBar).update(total=100, progress=0)
         self.query_one("#cancel").add_class("hidden")
         self.query_one("#back").remove_class("hidden")
@@ -889,30 +1029,164 @@ class RunScreen(Screen):
         elif event.button.id == "toggle-ai":
             self.action_toggle_ai()
         elif event.button.id == "back":
-            self.app.pop_screen()
+            self.leave()
         elif event.button.id == "openlog":
             from .__main__ import LOG_FILE
 
             open_folder(LOG_FILE.parent)
 
+    def leave(self) -> None:
+        self.app.pop_screen()
+
     def action_cancel(self) -> None:
         if self.finished:
-            self.app.pop_screen()
-            return
+            self.leave()
+        else:
+            self._stop_now()
+
+    def _stop_now(self) -> None:
         self.bridge.cancel.set()
         btn = self.query_one("#cancel", Button)
         btn.label, btn.disabled = "Cancelling...", True
         self.write("[yellow]Cancelling after the current step...[/]")
 
 
+class BatchBridge(Bridge):
+    def __init__(self, screen: "BatchScreen"):
+        super().__init__(screen)
+        self.finish_up = threading.Event()
+
+    def file_state(self, n, state, note=""):
+        self.app.call_from_thread(self.s.set_file, n, state, note)
+
+    def stop_after_file(self):
+        return self.finish_up.is_set()
+
+
+class BatchScreen(RunScreen):
+    """The same as for one file, plus the list of files. Never asks anything once it's running."""
+    STYLES = {"in queue": "dim", "in progress": "bold yellow", "complete": "green", "no speech": "dim",
+              "failed": "bold red"}
+
+    def __init__(self, settings: JobSettings, items: list[Item], folder: Path, for_item):
+        super().__init__(settings, items[0].info)
+        self.items, self.folder, self.for_item = items, folder, for_item
+        self.file_states = ["in queue"] * len(items)
+        self.current, self.started = 0, 0.0
+        self.pace: list[tuple[float, float]] = []  # (seconds taken, seconds of audio) for each finished file
+
+    def compose_files(self) -> ComposeResult:
+        yield DataTable(id="files", cursor_type="row", zebra_stripes=True)
+
+    def make_bridge(self) -> BatchBridge:
+        t = self.query_one("#files", DataTable)
+        t.add_columns("State", "File", "Length", "")
+        for i in self.items:
+            t.add_row(Text("in queue", "dim"), Text(str(i.rel)), media.fmt_duration(i.info.duration), "")
+        return BatchBridge(self)
+
+    def _title(self) -> Text:
+        t = Text.assemble((f"File {self.current + 1} of {len(self.items)}", "bold"), "  ·  ",
+                          (self.items[self.current].info.path.name, "bold"),
+                          f"  ·  {self.settings.speech.label} → {self.settings.translator_name}")
+        if self.pace:
+            took, audio = map(sum, zip(*self.pace))
+            left = took / max(audio, 1) * sum(i.info.duration for i in self.items[self.current:])
+            t.append(f"  ·  about {_long_time(left)} left", "dim")
+        return t
+
+    def set_file(self, n: int, state: str, note: str) -> None:
+        self.file_states[n] = state
+        t = self.query_one("#files", DataTable)
+        t.update_cell_at((n, 0), Text(state, self.STYLES[state]), update_width=True)
+        t.update_cell_at((n, 3), Text(note, "dim"), update_width=True)
+        item = self.items[n]
+        if state == "in progress":
+            self.current, self.started, self.info = n, time.time(), item.info
+            self.states = {k: "waiting" for k, _ in STAGES}
+            self._draw_stages()
+            self.query_one("#job-title", Static).update(self._title())
+            self.write(f"\n[bold]━━ {n + 1} of {len(self.items)}: {escape(str(item.rel))}[/]")
+            self.bridge.ai("section", f"File {n + 1} of {len(self.items)}: {item.rel}")
+            t.move_cursor(row=n)
+        elif state == "complete":
+            self.pace.append((time.time() - self.started, item.info.duration))
+            self.write("[green]Complete.[/]")
+        elif note:
+            self.write(f"[{'red' if state == 'failed' else 'yellow'}]{escape(note)}[/]")
+
+    @work(thread=True, exclusive=True, group="job")
+    def run_pipeline(self) -> None:
+        problem = ""
+        try:
+            run_batch(self.items, self.for_item, self.bridge)
+        except Cancelled:
+            problem = "Stopped."
+        except ScribeError as e:
+            problem = str(e)
+        except Exception as e:
+            log.exception("unexpected error")
+            problem = f"Unexpected error: {type(e).__name__}: {e}. Details are in the log file."
+        self.app.call_from_thread(self._ended, problem)
+
+    def _ended(self, problem: str) -> None:
+        self.finished = True
+        count = {s: self.file_states.count(s) for s in self.STYLES}
+        summary = " · ".join(f"{n} {'not done' if s == 'in queue' else s}" for s, n in count.items() if n)
+        self.write("")
+        if problem:
+            self.write(f"[bold yellow]{escape(problem)}[/]")
+        self.write(f"[bold]{summary}[/]")
+        if count["failed"] or count["in queue"]:
+            self.write("To do the rest, go back and press Start again. Finished files are skipped, and a file that was "
+                       "interrupted picks up where it stopped.")
+        self.query_one("#job-title", Static).update(Text.assemble(("Finished" if not problem else "Stopped", "bold"),
+                                                                  f"  ·  {summary}"))
+        self.set_progress(1.0 if not problem else 0.0, summary)
+        self.query_one("#cancel").add_class("hidden")
+        self.query_one("#back").remove_class("hidden")
+        self.query_one("#openfolder").remove_class("hidden")
+        self.query_one("#openlog").set_class(not count["failed"], "hidden")
+        self.query_one("#back").focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "openfolder":
+            open_folder(self.folder)
+
+    def leave(self) -> None:
+        self.dismiss(None)
+
+    @work(exclusive=True, group="ask")
+    async def action_cancel(self) -> None:
+        if self.finished:
+            self.leave()
+            return
+        answer = await self.app.push_screen_wait(Confirm(
+            "Stop processing?", "Finished files are kept. The current one picks up where it stopped next time.",
+            [("Stop now", "now", "error"), ("Stop after this file", "after", "warning"), ("Keep going", "no", "primary")]))
+        if self.finished:
+            return
+        if answer == "now":
+            self._stop_now()
+        elif answer == "after":
+            self.bridge.finish_up.set()
+            self.write("[yellow]Will stop after this file.[/]")
+
+
+def _long_time(sec: float) -> str:
+    minutes = max(1, round(sec / 60))
+    return f"{minutes // 60}h {minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+
+
 # ======================================================================== review screens
 
 class NotesReview(Screen[str | None]):
-    BINDINGS = [Binding("ctrl+s", "accept", "Continue"), Binding("escape", "reject", "Cancel job")]
+    BINDINGS = [Binding("ctrl+s", "accept", "Continue"), Binding("f2", "export", "Save notes to a file"),
+                Binding("escape", "reject", "Cancel job")]
 
-    def __init__(self, notes: str):
+    def __init__(self, notes: str, save_as: Path):
         super().__init__()
-        self.notes = notes
+        self.notes, self.save_as = notes, save_as
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -922,6 +1196,7 @@ class NotesReview(Screen[str | None]):
         yield TextArea(self.notes, id="notes-edit", language="markdown", soft_wrap=True)
         with Horizontal(id="run-buttons"):
             yield Button("Continue translating", variant="primary", id="ok")
+            yield Button("Save notes to a file...", id="export")
             yield Button("Cancel job", id="no")
         yield Footer()
 
@@ -929,7 +1204,23 @@ class NotesReview(Screen[str | None]):
         self.query_one(TextArea).focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.action_accept() if event.button.id == "ok" else self.action_reject()
+        {"ok": self.action_accept, "export": self.action_export, "no": self.action_reject}[event.button.id]()
+
+    def action_export(self) -> None:
+        """Save what's in the box right now, edits included. The job carries on waiting."""
+        def chosen(p: Path | None):
+            if not p:
+                return
+            try:
+                save_text(p, self.query_one(TextArea).text)
+            except ScribeError as e:
+                self.notify(f"{e.message} {e.hint}", severity="error", markup=False)
+                return
+            self.save_as = p  # start from here if they save again
+            self.notify(f"Saved {p.name}", markup=False)
+
+        self.app.push_screen(FilePicker(self.save_as.parent, "Save the notes to a file", {".txt", ".md"}, "save",
+                                        self.save_as.name), chosen)
 
     def action_accept(self) -> None:
         self.dismiss(self.query_one(TextArea).text)
@@ -1075,7 +1366,8 @@ class DoneScreen(Screen):
         self.outputs = outputs
 
     def compose(self) -> ComposeResult:
-        files = "\n".join(f"- `{p.name}`" for p in self.outputs)
+        home = self.outputs[0].parent
+        files = "\n".join(f"- `{p.name if p.parent == home else p}`" for p in self.outputs)
         yield Header()
         yield Markdown(f"# ✓ Done\n\nSaved next to your file in `{self.outputs[0].parent}`:\n\n{files}\n\n"
                        "Most players load `Name.en.srt` automatically when it sits next to the file. "
@@ -1111,14 +1403,15 @@ class ScribeApp(App):
     #help { width: 2fr; border-left: tall $primary 40%; padding: 0 1; overflow-y: auto; }
     .field { margin-top: 1; color: $text-accent; text-style: bold; }
     .file-row { height: auto; }
-    #path, #notes-file { width: 1fr; }
+    #path, #notes-file, #notes-dir, #fileinfo { width: 1fr; }
     #fileinfo, #notes-info { margin: 0 1; }
+    .folder-only { margin-left: 3; }
     #content { width: 100%; }
     #start { margin: 1 0 2 0; width: 100%; }
     .hidden { display: none; }
     Checkbox { border: none; padding: 0; }
 
-    Confirm, FilePicker, EditLine { align: center middle; }
+    Confirm, FilePicker, FileList, ServiceSetup, EditLine { align: center middle; }
     #dialog { width: 72; max-width: 95%; height: auto; max-height: 90%; padding: 1 2; background: $panel;
               border: thick $warning; }
     #dialog.info { border: thick $primary; }
@@ -1128,12 +1421,18 @@ class ScribeApp(App):
     #dialog-buttons { height: auto; align-horizontal: right; margin-top: 1; }
     #dialog-buttons Button { margin-left: 1; }
     #picker { width: 90%; height: 85%; padding: 1 2; background: $panel; border: thick $primary; }
-    #picker-tree { height: 1fr; }
+    #picker-tree, FileList #files { height: 1fr; }
+    #service { width: 90; max-width: 95%; height: auto; max-height: 95%; padding: 1 2; background: $panel;
+               border: thick $primary; }
+    #service-form { height: auto; max-height: 32; }
+    #sv-guide { margin: 1 0 0 0; padding: 0 1; }
+    #sv-status { margin-top: 1; min-height: 2; }
 
     #job-title { padding: 0 1; background: $boost; }
     #run-main { height: 1fr; }
     #stages { width: 28; padding: 1 1; border-right: tall $primary 40%; }
     #run-right { padding: 1 2; }
+    BatchScreen #files { height: auto; max-height: 40%; margin-bottom: 1; }
     #ptext { margin-bottom: 1; }
     #pbar { margin-bottom: 1; }
     #log, #ai { height: 1fr; border: round $primary 30%; }
